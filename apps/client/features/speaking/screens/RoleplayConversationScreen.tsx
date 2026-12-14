@@ -30,7 +30,9 @@ import { usePreferencesStore } from '../../../state/preferencesStore';
 import { WaveformMicRing } from '../components/WaveformMicRing';
 import RoleplayScenarioHeader from '../components/RoleplayScenarioHeader';
 import RoleplayTranscriptList from '../components/RoleplayTranscriptList';
-import { hostedVoiceEnabled } from '../../shared/services/obumSpeech';
+import { VoicePicker } from '../../shared/components/VoicePicker';
+import type { SpeechVoice } from '../../shared/services/obumSpeechWeb';
+import { finnishVoices, hostedVoiceEnabled } from '../../shared/services/obumSpeech';
 import { primeRoleplayAudioPlayback, speakRoleplayText, stopRoleplayAudioPlayback, uiSounds } from '../services/roleplayAudio';
 import { useRoleplayRecorder } from '../hooks/useRoleplayRecorder';
 import { SessionCompletion } from '../components/SessionCompletion';
@@ -901,6 +903,8 @@ export default function RoleplayConversationScreen({
   const [scenario, setScenario] = useState<RoleplayScenarioSummary | null>(null);
   const [personaName, setPersonaName] = useState<string>('AI');
   const [messages, setMessages] = useState<TranscriptMessage[]>([]);
+  const [selectedVoice, setSelectedVoice] = useState<SpeechVoice>();
+  const selectedStyle = useRef<string | undefined>(undefined);
   const [voiceProfile, setVoiceProfile] = useState('yki_standard_female');
   const [loading, setLoading] = useState(true);
   const [pendingOpeningAudio, setPendingOpeningAudio] = useState<{
@@ -1030,6 +1034,7 @@ export default function RoleplayConversationScreen({
       if (openingAudioPlayedRef.current !== key || run !== generation.current) return;
       void speakRoleplayText({
         text: pendingOpeningAudio.text,
+        selectedStyle: selectedStyle.current,
         voiceProfile: pendingOpeningAudio.voiceProfile,
         onStart: () => setConversationUiState('aiSpeaking'),
         onFinish: () => setConversationUiState('userListening'),
@@ -1105,6 +1110,7 @@ export default function RoleplayConversationScreen({
         let ttsCreated = true;
         playedReplyAudio = await speakRoleplayText({
           text: response.aiText,
+          selectedStyle: selectedStyle.current,
           voiceProfile: playbackProfile(response),
           onStart: () => setConversationUiState('aiSpeaking'),
           onFinish: () => {
@@ -1252,8 +1258,8 @@ export default function RoleplayConversationScreen({
     [messages],
   );
 
-  const replayLatestAssistant = useCallback(() => {
-    if (!latestAssistantMessage?.text || textMode || feedbackReport || turnInFlight.current ||
+  const replayLatestAssistant = useCallback((explicit = false) => {
+    if (!latestAssistantMessage?.text || (!explicit && textMode) || feedbackReport || turnInFlight.current ||
         micInFlight.current || recorder.phase === 'recording' || recorder.phase === 'uploading') return;
     const run = generation.current;
     cancelOpening();
@@ -1261,6 +1267,7 @@ export default function RoleplayConversationScreen({
     void (async () => {
       const played = await speakRoleplayText({
         text: latestAssistantMessage.text,
+        selectedStyle: selectedStyle.current,
         voiceProfile,
         onStart: () => setConversationUiState('aiSpeaking'),
         onFinish: () => setConversationUiState('userListening'),
@@ -1447,7 +1454,20 @@ export default function RoleplayConversationScreen({
             void startSession();
           }
         }}
-        onReplayAudio={latestAssistantMessage ? replayLatestAssistant : undefined}
+        voicePicker={hostedVoiceEnabled() ? (
+          <VoicePicker
+            load={finnishVoices}
+            selected={selectedVoice}
+            disabled={loading || submitting || micBusy || recorder.phase === 'recording' ||
+              recorder.phase === 'uploading' || Boolean(feedbackReport)}
+            onSelect={(voice) => {
+              selectedStyle.current = voice?.id;
+              setSelectedVoice(voice);
+              replayLatestAssistant(true);
+            }}
+          />
+        ) : undefined}
+        onReplayAudio={latestAssistantMessage ? () => replayLatestAssistant(true) : undefined}
         onReplayConversation={() => {
           void startSession(
             feedbackReport?.scenario?.id ??

@@ -69,6 +69,7 @@ export async function primeRoleplayAudioPlayback() {
 export async function speakRoleplayText(args: {
   text: string;
   voiceProfile?: string;
+  selectedStyle?: string;
   speed?: number;
   onStart?: () => void;
   onFinish?: () => void;
@@ -100,7 +101,8 @@ export async function speakRoleplayText(args: {
     if (controller) {
       const timeout = setTimeout(() => controller.abort(), 45000);
       try {
-        clip = await requestObumClip(args.text, voicePreference ?? 'default', controller.signal, args.speed);
+        const style = args.selectedStyle ?? voicePreference ?? 'default';
+        clip = await requestObumClip(args.text, style, controller.signal, args.speed);
         if (!active) {
           URL.revokeObjectURL(clip);
           return false;
