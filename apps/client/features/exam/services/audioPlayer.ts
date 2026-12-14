@@ -1,6 +1,4 @@
-import { Platform } from 'react-native';
-import { getAuthToken } from '@core/api/apiClient';
-import { getClientDeviceHeaders } from '@core/api/deviceIdentity';
+import { hostedVoiceEnabled, requestObumClip } from '../../shared/services/obumSpeech';
 import { requestVoiceTts } from '@core/api/voice';
 import { resolveApiUrl } from '@core/api/apiConfig';
 import { audioSession } from '../../shared/services/audioSession';
@@ -29,28 +27,10 @@ async function playObumSpeech(
   localRequest = request;
   const clips: string[] = [];
   try {
-    const headers = new Headers({ 'Content-Type': 'application/json' });
-    for (const [name, value] of Object.entries(await getClientDeviceHeaders())) {
-      headers.set(name, value);
-    }
-    const token = getAuthToken();
-    if (!token) throw new Error('Sign in to listen.');
-    headers.set('Authorization', 'Bearer ' + token);
-    const endpoint = resolveApiUrl('/api/v1/voice/obumspeech');
-    if (!/^https:\/\//.test(endpoint) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(endpoint)) {
-      throw new Error('Secure audio connection required.');
-    }
     // The local model runs one job at a time. Prepare dialogue in turn order.
     for (const { text, style } of lines) {
       if (sequence !== playbackSequence) return;
-      const response = await fetch(endpoint, {
-        method: 'POST', headers, signal: request.signal, redirect: 'error', cache: 'no-store',
-        body: JSON.stringify({ text, style, locale: 'fi-FI', speed: 0.9 }),
-      });
-      if (!response.ok || response.headers.get('content-type')?.split(';')[0] !== 'audio/wav') {
-        throw new Error('Audio unavailable.');
-      }
-      clips.push(URL.createObjectURL(await response.blob()));
+      clips.push(await requestObumClip(text, style, request.signal));
     }
     for (let i = 0; i < clips.length; i++) {
       if (sequence !== playbackSequence) return;
@@ -241,7 +221,7 @@ export const audioPlayer = {
 
     try {
       const dialogueTurns = parseYkiDialogueTurns(text);
-      if (Platform.OS === 'web' && process.env.EXPO_PUBLIC_OBUMSPEECH_ENABLED === '1') {
+      if (hostedVoiceEnabled()) {
         const lines = dialogueTurns
           ? dialogueTurns.map(turn => ({ text: turn.text, style: turn.voicePreference }))
           : [{ text, style: 'default' }];

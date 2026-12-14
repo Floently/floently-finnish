@@ -30,6 +30,7 @@ import { usePreferencesStore } from '../../../state/preferencesStore';
 import { WaveformMicRing } from '../components/WaveformMicRing';
 import RoleplayScenarioHeader from '../components/RoleplayScenarioHeader';
 import RoleplayTranscriptList from '../components/RoleplayTranscriptList';
+import { hostedVoiceEnabled } from '../../shared/services/obumSpeech';
 import { primeRoleplayAudioPlayback, speakRoleplayText, stopRoleplayAudioPlayback, uiSounds } from '../services/roleplayAudio';
 import { useRoleplayRecorder } from '../hooks/useRoleplayRecorder';
 import { SessionCompletion } from '../components/SessionCompletion';
@@ -37,6 +38,17 @@ import VoiceConversationExperience, { type VoiceConversationUiState } from '../c
 import type { TranscriptMessage } from '../types';
 
 const AUTO_PLAY_ROLEPLAY_OPENING_AUDIO = true;
+
+function playbackProfile(reply: {
+  voiceProfile: string;
+  personaGender?: 'male' | 'female';
+  semanticVoiceProfile?: string;
+  voiceIdentity?: { gender: string };
+}) {
+  if (!hostedVoiceEnabled()) return reply.voiceProfile;
+  // A resolved provider token can be opaque. Prefer the actual persona.
+  return reply.voiceIdentity?.gender ?? reply.personaGender ?? reply.semanticVoiceProfile ?? reply.voiceProfile;
+}
 
 function messageId(prefix: string) {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -880,6 +892,7 @@ export default function RoleplayConversationScreen({
   roleplayMode: RoleplayMode;
 }) {
   const recorder = useRoleplayRecorder('fi-FI');
+  const cancelRecording = recorder.cancelRecording;
   const themeMode = usePreferencesStore((state) => state.themeMode);
   const palette = getFloentlyPalette(themeMode);
   const isLight = themeMode === 'light';
@@ -896,6 +909,13 @@ export default function RoleplayConversationScreen({
     voiceProfile?: string;
   } | null>(null);
   const openingAudioPlayedRef = useRef<string | null>(null);
+  const generation = useRef(0);
+  const turnInFlight = useRef(false);
+  const micInFlight = useRef(false);
+  const cancelOpening = useCallback(() => {
+    openingAudioPlayedRef.current = null;
+    setPendingOpeningAudio(null);
+  }, []);
   const [submitting, setSubmitting] = useState(false);
   const [currentTurn, setCurrentTurn] = useState(0);
   const [maxTurns, setMaxTurns] = useState(5);
@@ -926,9 +946,16 @@ export default function RoleplayConversationScreen({
 
   // ---- session start ----
   const startSession = useCallback(async (overrideScenarioId?: string) => {
-    await stopRoleplayAudioPlayback();
-
+    const run = ++generation.current;
+    turnInFlight.current = false;
+    micInFlight.current = false;
+    setMicBusy(false);
+    setSubmitting(false);
+    setSessionId(null);
     setLoading(true);
+    if (Platform.OS === 'web') await cancelRecording();
+    await stopRoleplayAudioPlayback();
+    if (generation.current !== run) return;
     setError(null);
     setFeedbackReport(null);
     setFeedbackLine(null);
@@ -955,9 +982,10 @@ export default function RoleplayConversationScreen({
         scenarioId: resolvedScenarioId,
         contextLabel,
       });
+      if (generation.current !== run) return;
       setSessionId(payload.sessionId);
       setScenario(payload.scenario);
-      setVoiceProfile(payload.voiceProfile);
+      setVoiceProfile(playbackProfile(payload));
       setMaxTurns(payload.maxUserTurns);
       // Use persona name from backend (fallback to 'AI' for old server versions)
       const name = resolvePersonaName({
@@ -975,16 +1003,17 @@ export default function RoleplayConversationScreen({
       setPendingOpeningAudio({
         sessionId: payload.sessionId,
         text: payload.openingText,
-        voiceProfile: payload.voiceProfile,
+        voiceProfile: playbackProfile(payload),
       });
     } catch (err) {
+      if (generation.current !== run) return;
       setError(err instanceof Error ? err.message : 'Failed to start roleplay');
       setConversationUiState('error');
       await uiSounds.error();
     } finally {
-      setLoading(false);
+      if (generation.current === run) setLoading(false);
     }
-  }, [contextLabel, levelBand, profession, roleplayMode, scenarioId]);
+  }, [cancelRecording, contextLabel, levelBand, profession, roleplayMode, scenarioId]);
 
   useEffect(() => {
     if (!AUTO_PLAY_ROLEPLAY_OPENING_AUDIO) return;
@@ -996,7 +1025,9 @@ export default function RoleplayConversationScreen({
     if (openingAudioPlayedRef.current === key) return;
     openingAudioPlayedRef.current = key;
 
+    const run = generation.current;
     const timer = setTimeout(() => {
+      if (openingAudioPlayedRef.current !== key || run !== generation.current) return;
       void speakRoleplayText({
         text: pendingOpeningAudio.text,
         voiceProfile: pendingOpeningAudio.voiceProfile,
@@ -1007,7 +1038,7 @@ export default function RoleplayConversationScreen({
           setConversationUiState('userListening');
         },
       }).then((played) => {
-        if (!played) setConversationUiState('userListening');
+        if (!played && generation.current === run && openingAudioPlayedRef.current === key) setConversationUiState('userListening');
       });
     }, 350);
 
@@ -1017,12 +1048,16 @@ export default function RoleplayConversationScreen({
 
   useEffect(() => {
     void startSession();
-    return () => { void stopRoleplayAudioPlayback(); };
+    return () => { generation.current++; void stopRoleplayAudioPlayback(); };
   }, [startSession]);
 
   // ---- submit transcript ----
   const submitTranscript = useCallback(async (transcript: string) => {
-    if (!sessionId || !transcript.trim() || feedbackReport) return;
+    if (!sessionId || !transcript.trim() || feedbackReport || turnInFlight.current) return;
+    const run = generation.current;
+    turnInFlight.current = true;
+    cancelOpening();
+    void stopRoleplayAudioPlayback();
     setSubmitting(true);
     setConversationUiState('processing');
     setError(null);
@@ -1032,9 +1067,11 @@ export default function RoleplayConversationScreen({
         speaker: 'user',
         text: transcript.trim(),
       };
-      setMessages((cur) => [...cur, userMessage]);
 
       const response = await submitRoleplayTurn({ sessionId, transcript: transcript.trim() });
+      if (generation.current !== run) return;
+      setManualText('');
+      if (response.voiceProfile) setVoiceProfile(playbackProfile(response));
       setPersonaName((current) =>
         resolvePersonaName({
           explicit: (response as any).personaName,
@@ -1051,11 +1088,10 @@ export default function RoleplayConversationScreen({
         speaker: 'assistant',
         text: response.aiText,
       };
-      setMessages((cur) => [...cur, aiMessage]);
+      setMessages((cur) => [...cur, userMessage, aiMessage]);
 
       setRemoteAudioAvailable(true);
-      await stopRoleplayAudioPlayback();
-      await new Promise((resolve) => setTimeout(resolve, 120));
+
 
       let playedReplyAudio = false;
       let playbackDone: Promise<void> | null = null;
@@ -1069,7 +1105,7 @@ export default function RoleplayConversationScreen({
         let ttsCreated = true;
         playedReplyAudio = await speakRoleplayText({
           text: response.aiText,
-          voiceProfile: response.voiceProfile,
+          voiceProfile: playbackProfile(response),
           onStart: () => setConversationUiState('aiSpeaking'),
           onFinish: () => {
             resolvePlayback();
@@ -1084,6 +1120,7 @@ export default function RoleplayConversationScreen({
           },
         });
 
+        if (generation.current !== run) return;
         if (!playedReplyAudio && ttsCreated) {
           resolvePlayback();
           setFeedbackLine((current) => current ?? 'Audio playback was blocked. Continuing with text.');
@@ -1095,13 +1132,19 @@ export default function RoleplayConversationScreen({
 
       if (response.completed) {
         if (playedReplyAudio && playbackDone) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
           await Promise.race([
             playbackDone,
-            new Promise<void>((resolve) => setTimeout(resolve, 15000)),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, 185000);
+            }),
           ]);
+          clearTimeout(timer);
+          if (generation.current !== run) return;
         }
 
         const finished = await finishRoleplaySession(sessionId);
+        if (generation.current !== run) return;
         if (typeof finished === 'object' && 'transcriptAnnotated' in finished) {
           const fullReport = finished as unknown as FeedbackReport;
           setPersonaName((current) =>
@@ -1135,14 +1178,17 @@ export default function RoleplayConversationScreen({
         await uiSounds.success();
       }
     } catch (err) {
+      if (generation.current !== run) return;
       setError(err instanceof Error ? err.message : 'Failed to submit turn');
       setConversationUiState('error');
       await uiSounds.error();
     } finally {
-      setSubmitting(false);
-      setManualText('');
+      if (generation.current === run) {
+        turnInFlight.current = false;
+        setSubmitting(false);
+      }
     }
-  }, [sessionId, feedbackReport, personaName, levelBand, scenario, currentTurn, textMode]);
+  }, [sessionId, feedbackReport, personaName, levelBand, scenario, currentTurn, textMode, cancelOpening]);
 
   const canSendManual = useMemo(
     () => Boolean(manualText.trim()) && !submitting && !feedbackReport,
@@ -1164,14 +1210,19 @@ export default function RoleplayConversationScreen({
   }, [feedbackReport, recorder.phase]);
 
   const handleMicTap = useCallback(() => {
+    if (!sessionId || submitting || turnInFlight.current || feedbackReport || micBusy ||
+        micInFlight.current || recorder.phase === 'uploading') return;
+    const run = generation.current;
+    micInFlight.current = true;
+    cancelOpening();
     void primeRoleplayAudioPlayback();
-    if (submitting || feedbackReport || micBusy || recorder.phase === 'uploading') return;
     void (async () => {
       setMicBusy(true);
       try {
         if (recorder.phase === 'recording') {
           setConversationUiState('processing');
           const transcript = await recorder.stopRecording();
+          if (generation.current !== run) return;
           if (transcript) {
             await submitTranscript(transcript);
           } else {
@@ -1185,13 +1236,16 @@ export default function RoleplayConversationScreen({
             await uiSounds.tap();
           }
 
-          await recorder.startRecording();
+          if (generation.current === run) await recorder.startRecording();
         }
       } finally {
-        setMicBusy(false);
+        if (generation.current === run) {
+          micInFlight.current = false;
+          setMicBusy(false);
+        }
       }
     })();
-  }, [feedbackReport, micBusy, recorder, submitTranscript, submitting]);
+  }, [feedbackReport, micBusy, recorder, submitTranscript, submitting, sessionId, cancelOpening]);
 
   const latestAssistantMessage = useMemo(
     () => [...messages].reverse().find((message) => message.speaker === 'assistant') ?? null,
@@ -1199,9 +1253,12 @@ export default function RoleplayConversationScreen({
   );
 
   const replayLatestAssistant = useCallback(() => {
-    if (!latestAssistantMessage?.text || textMode || feedbackReport) return;
+    if (!latestAssistantMessage?.text || textMode || feedbackReport || turnInFlight.current ||
+        micInFlight.current || recorder.phase === 'recording' || recorder.phase === 'uploading') return;
+    const run = generation.current;
+    cancelOpening();
+    setRemoteAudioAvailable(true);
     void (async () => {
-      await stopRoleplayAudioPlayback();
       const played = await speakRoleplayText({
         text: latestAssistantMessage.text,
         voiceProfile,
@@ -1212,9 +1269,9 @@ export default function RoleplayConversationScreen({
           setConversationUiState('userListening');
         },
       });
-      if (!played) setConversationUiState('userListening');
+      if (!played && generation.current === run && !micInFlight.current && !turnInFlight.current) setConversationUiState('userListening');
     })();
-  }, [feedbackReport, latestAssistantMessage, textMode, voiceProfile]);
+  }, [feedbackReport, latestAssistantMessage, textMode, voiceProfile, recorder.phase, cancelOpening]);
 
   // ── Issue #5: Export with format selection ───────────────────────────────
   // Previously this only produced .md. Now the user picks markdown, plain
@@ -1373,9 +1430,11 @@ export default function RoleplayConversationScreen({
         onChangeManualText={setManualText}
         onDownloadTranscript={handleDownload}
         onEnterTextMode={() => {
+          if (turnInFlight.current || micInFlight.current || recorder.phase === 'recording') return;
+          cancelOpening();
+          void stopRoleplayAudioPlayback();
           setTextMode(true);
           if (conversationUiState === 'aiSpeaking') {
-            void stopRoleplayAudioPlayback();
             setConversationUiState('userListening');
           }
         }}
