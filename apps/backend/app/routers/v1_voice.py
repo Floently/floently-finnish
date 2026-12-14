@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from fastapi import APIRouter, File, Form, Header, Request, UploadFile
@@ -90,5 +91,39 @@ def build_voice_router() -> APIRouter:
             data=analyze_pronunciation(expected_text=payload.expected_text, transcript=payload.transcript),
             request_id=get_request_id(request),
         )
+
+    @router.get("/voice/obumspeech")
+    def obumspeech_catalog(authorization: str | None = Header(default=None)):
+        from fastapi import HTTPException
+        from app.services.tts.obumspeech_client import SpeechError, voices
+        from app.services.yki_exam_runtime_guard import rate_limiter
+
+        user, _ = current_user_from_authorization(authorization)
+        if os.environ.get("OBUMSPEECH_ENABLED") != "1":
+            raise HTTPException(status_code=503, detail="ObumSpeech disabled")
+        rate_limiter.check(scope="tts_generate", key=str(user["user_id"]), limit=30, window_seconds=60)
+        from fastapi.responses import JSONResponse
+        try:
+            return JSONResponse(voices(app="kielivalmis"), headers={"Cache-Control": "private, no-store"})
+        except SpeechError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+
+    @router.post("/voice/obumspeech")
+    def obumspeech_audio(payload: dict[str, Any], authorization: str | None = Header(default=None)):
+        from fastapi import HTTPException, Response
+        from app.services.tts.obumspeech_client import SpeechError, render
+        from app.services.yki_exam_runtime_guard import rate_limiter
+
+        user, _ = current_user_from_authorization(authorization)
+        if os.environ.get("OBUMSPEECH_ENABLED") != "1":
+            raise HTTPException(status_code=503, detail="ObumSpeech disabled")
+        rate_limiter.check(scope="tts_generate", key=str(user["user_id"]), limit=30, window_seconds=60)
+        try:
+            if set(payload) - {"text", "locale", "style", "speed"} or "text" not in payload:
+                raise HTTPException(status_code=422, detail="Invalid speech fields")
+            audio = render(app="kielivalmis", **payload)
+        except SpeechError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+        return Response(content=audio, media_type="audio/wav", headers={"Cache-Control": "private, no-store"})
 
     return router
