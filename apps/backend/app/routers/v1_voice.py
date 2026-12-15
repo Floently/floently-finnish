@@ -96,6 +96,7 @@ def build_voice_router() -> APIRouter:
     def obumspeech_catalog(authorization: str | None = Header(default=None)):
         from fastapi import HTTPException
         from app.services.tts.obumspeech_client import SpeechError, voices
+        from app.services.tts.r12_portraits import with_portraits
         from app.services.yki_exam_runtime_guard import rate_limiter
 
         user, _ = current_user_from_authorization(authorization)
@@ -104,7 +105,7 @@ def build_voice_router() -> APIRouter:
         rate_limiter.check(scope="tts_generate", key=str(user["user_id"]), limit=30, window_seconds=60)
         from fastapi.responses import JSONResponse
         try:
-            return JSONResponse(voices(app="kielivalmis"), headers={"Cache-Control": "private, no-store"})
+            return JSONResponse(with_portraits(voices(app="kielivalmis")), headers={"Cache-Control": "private, no-store"})
         except SpeechError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from None
 
