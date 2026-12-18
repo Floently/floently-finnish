@@ -205,6 +205,8 @@ export function useRoleplayRecorder(locale = 'fi-FI') {
 
   const recordingRef = useRef<typeof nativeRecorder | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const capture = useRef(0);
+  const meter = useRef<AudioContext | null>(null);
   const chunkRef = useRef<Blob[]>([]);
   const startedAtRef = useRef<number>(0);
   const phaseRef = useRef<RecorderPhase>('idle');
@@ -212,6 +214,14 @@ export function useRoleplayRecorder(locale = 'fi-FI') {
   const pendingStopRef = useRef(false);
   const stopRecordingRef = useRef<() => Promise<string | null>>(async () => null);
   const amplitudePollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const releaseMeter = useCallback(() => {
+    if (amplitudePollRef.current) clearInterval(amplitudePollRef.current);
+    amplitudePollRef.current = null;
+    const context = meter.current;
+    meter.current = null;
+    if (context) void context.close().catch(() => {});
+  }, []);
 
   useEffect(() => {
     const duration = Number(nativeRecorderState?.durationMillis ?? 0);
@@ -245,6 +255,8 @@ export function useRoleplayRecorder(locale = 'fi-FI') {
       || phaseRef.current === 'recording'
       || phaseRef.current === 'uploading'
     ) return;
+    const attempt = ++capture.current;
+    let acquired: MediaStream | undefined;
     startingRef.current = true;
     pendingStopRef.current = false;
     startedAtRef.current = 0;
@@ -263,7 +275,13 @@ export function useRoleplayRecorder(locale = 'fi-FI') {
         if (typeof MediaRecorder === 'undefined') {
           throw new Error('Microphone recording is not supported in this browser.');
         }
+        if (attempt !== capture.current) return;
         const stream = await getWebMicrophoneStream();
+        if (attempt !== capture.current) {
+          stream.getTracks().forEach(track => track.stop());
+          return;
+        }
+        acquired = stream;
         const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
           ? 'audio/webm;codecs=opus'
           : MediaRecorder.isTypeSupported('audio/mp4')
@@ -272,7 +290,7 @@ export function useRoleplayRecorder(locale = 'fi-FI') {
         const recorder = new MediaRecorder(stream, { mimeType });
         chunkRef.current = [];
         recorder.ondataavailable = (event) => {
-          if (event.data.size > 0) chunkRef.current.push(event.data);
+          if (capture.current === attempt && event.data.size > 0) chunkRef.current.push(event.data);
         };
         recorder.start(250);
         startedAtRef.current = Date.now();
@@ -282,6 +300,7 @@ export function useRoleplayRecorder(locale = 'fi-FI') {
           const AudioContextCtor = (window as any).AudioContext || (window as any).webkitAudioContext;
           if (AudioContextCtor) {
             const ctx: AudioContext = new AudioContextCtor();
+            meter.current = ctx;
             const source = ctx.createMediaStreamSource(stream);
             const analyser = ctx.createAnalyser();
             analyser.fftSize = 512;
@@ -320,6 +339,8 @@ export function useRoleplayRecorder(locale = 'fi-FI') {
         void stopRecordingRef.current();
       }
     } catch (err) {
+      acquired?.getTracks().forEach(track => track.stop());
+      if (attempt !== capture.current) return;
       if (Platform.OS !== 'web') {
         await audioSession.finishRecording('VOICE_RECORDING_UNAVAILABLE');
       }
@@ -349,15 +370,23 @@ export function useRoleplayRecorder(locale = 'fi-FI') {
       if (Platform.OS === 'web') {
         const recorder = mediaRecorderRef.current;
         if (!recorder) throw new Error('Recorder not ready');
+        const attempt = capture.current;
+        releaseMeter();
         const mimeType = recorder.mimeType || 'audio/webm';
         const blob = await new Promise<Blob>((resolve, reject) => {
           recorder.onerror = () => reject(new Error('Recording failed'));
           recorder.onstop = () => resolve(new Blob(chunkRef.current, { type: mimeType }));
-          recorder.stop();
-          recorder.stream.getTracks().forEach((track) => track.stop());
+          try {
+            recorder.stop();
+          } finally {
+            recorder.stream.getTracks().forEach((track) => track.stop());
+          }
         });
+        if (attempt !== capture.current) return null;
         mediaRecorderRef.current = null;
+        chunkRef.current = [];
         await uiSounds.micOff();
+        if (attempt !== capture.current) return null;
         if (durationMs < MIN_ROLEPLAY_RECORDING_MS) {
           setPhaseSafe('idle');
           setError('Record at least 3 seconds. Speak one full sentence, then tap the mic again. You can also type your answer.');
@@ -532,16 +561,21 @@ export function useRoleplayRecorder(locale = 'fi-FI') {
       await uiSounds.error();
       return null;
     }
-  }, [locale, setPhaseSafe]);
+  }, [locale, releaseMeter, setPhaseSafe]);
 
   stopRecordingRef.current = stopRecording;
 
   const cancelRecording = useCallback(async () => {
     try {
       if (Platform.OS === 'web') {
-        mediaRecorderRef.current?.stream.getTracks().forEach((track) => track.stop());
-        mediaRecorderRef.current?.stop();
+        capture.current++;
+        releaseMeter();
+        const recorder = mediaRecorderRef.current;
         mediaRecorderRef.current = null;
+        if (recorder) {
+          recorder.stream.getTracks().forEach(track => track.stop());
+          if (recorder.state !== 'inactive') recorder.stop();
+        }
       } else if (recordingRef.current) {
         try { await recordingRef.current.stop(); } catch {}
         recordingRef.current = null;
@@ -552,7 +586,11 @@ export function useRoleplayRecorder(locale = 'fi-FI') {
       setPhaseSafe('idle');
       chunkRef.current = [];
     }
-  }, [setPhaseSafe]);
+  }, [releaseMeter, setPhaseSafe]);
+
+  useEffect(() => () => {
+    if (Platform.OS === 'web') void cancelRecording();
+  }, [cancelRecording]);
 
   const isRecording = useMemo(() => phase === 'recording', [phase]);
 

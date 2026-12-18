@@ -1,3 +1,4 @@
+import { hostedVoiceEnabled, requestObumClip } from '../../shared/services/obumSpeech';
 import { requestVoiceTts } from '@core/api/voice';
 import { resolveApiUrl } from '@core/api/apiConfig';
 import { audioSession } from '../../shared/services/audioSession';
@@ -14,6 +15,36 @@ type YkiDialogueTurn = {
   voiceProfile: 'yki_standard_female' | 'yki_standard_male';
   text: string;
 };
+
+let localRequest: AbortController | null = null;
+
+async function playObumSpeech(
+  lines: Array<{ text: string; style: string }>,
+  sequence: number,
+  callbacks?: PlaybackCallbacks,
+) {
+  const request = new AbortController();
+  localRequest = request;
+  const clips: string[] = [];
+  try {
+    // The local model runs one job at a time. Prepare dialogue in turn order.
+    for (const { text, style } of lines) {
+      if (sequence !== playbackSequence) return;
+      clips.push(await requestObumClip(text, style, request.signal));
+    }
+    for (let i = 0; i < clips.length; i++) {
+      if (sequence !== playbackSequence) return;
+      if (!await playManagedUntilEnd(clips[i], i === 0 ? callbacks?.onStart : undefined, true)) {
+        throw new Error('Playback unavailable.');
+      }
+      if (i + 1 < clips.length) await new Promise(resolve => setTimeout(resolve, 180));
+    }
+    if (sequence === playbackSequence) callbacks?.onEnd?.();
+  } finally {
+    clips.forEach(url => URL.revokeObjectURL(url));
+    if (localRequest === request) localRequest = null;
+  }
+}
 
 let playbackSequence = 0;
 let cancelActiveSegmentWait: (() => void) | null = null;
@@ -85,6 +116,7 @@ async function synthesizeDefaultText(text: string) {
 async function playManagedUntilEnd(
   uri: string,
   onStart?: () => void,
+  blob = false,
 ): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     let settled = false;
@@ -103,7 +135,7 @@ async function playManagedUntilEnd(
 
     void audioSession
       .playManaged(
-        { uri: resolveApiUrl(uri) },
+        { uri: blob ? uri : resolveApiUrl(uri) },
         {
           onStart,
           onEnd: () => finish(true),
@@ -183,11 +215,19 @@ export const audioPlayer = {
     callbacks?: PlaybackCallbacks,
   ): Promise<void> {
     const sequenceId = ++playbackSequence;
+    localRequest?.abort();
     cancelActiveSegmentWait?.();
     cancelActiveSegmentWait = null;
 
     try {
       const dialogueTurns = parseYkiDialogueTurns(text);
+      if (hostedVoiceEnabled()) {
+        const lines = dialogueTurns
+          ? dialogueTurns.map(turn => ({ text: turn.text, style: turn.voicePreference }))
+          : [{ text, style: 'default' }];
+        await playObumSpeech(lines, sequenceId, callbacks);
+        return;
+      }
       if (dialogueTurns) {
         await playYkiDialogueSequence(dialogueTurns, callbacks, sequenceId);
         return;
@@ -217,6 +257,7 @@ export const audioPlayer = {
 
   async stopAsync() {
     playbackSequence += 1;
+    localRequest?.abort();
     cancelActiveSegmentWait?.();
     cancelActiveSegmentWait = null;
     await audioSession.stopManagedPlayback();

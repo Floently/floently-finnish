@@ -66,6 +66,7 @@ type Props = {
   onExitTextMode: () => void;
   onMicPress: () => void;
   onNextConversation: () => void;
+  voicePicker?: React.ReactNode;
   onReplayAudio?: () => void;
   onReplayConversation: () => void;
   onSendManual: () => void;
@@ -610,6 +611,7 @@ export default function VoiceConversationExperience({
   onExitTextMode,
   onMicPress,
   onNextConversation,
+  voicePicker,
   onReplayAudio,
   onReplayConversation,
   onSendManual,
@@ -826,6 +828,7 @@ export default function VoiceConversationExperience({
           </View>
 
           <View style={styles.traySecondaryRow}>
+            {voicePicker}
             {textMode ? (
               <Pressable
                 testID="voice-mode-return"
@@ -1182,7 +1185,8 @@ const styles = StyleSheet.create({
   },
   traySecondaryRow: {
     flexDirection: 'row',
-    gap: 16,
+    flexWrap: 'wrap',
+    gap: 5,
     justifyContent: 'center',
     minHeight: 30,
     paddingTop: 8,

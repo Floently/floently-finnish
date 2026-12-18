@@ -1,3 +1,4 @@
+import { hostedVoiceEnabled, requestObumClip } from '../../shared/services/obumSpeech';
 import { requestVoiceTts } from '@core/api/voice';
 import { audioSession } from '../../shared/services/audioSession';
 
@@ -9,19 +10,22 @@ const errorSound = require('../../../components/public/sounds/ui/error.wav');
 const successSound = require('../../../components/public/sounds/ui/success_chime.wav');
 
 export const uiSounds = {
-  tap: () => audioSession.playTransientAsset(tapSound),
-  micOn: () => audioSession.playTransientAsset(micOnSound),
+  tap: () => audioSession.playTransientAsset(tapSound).catch(() => false),
+  micOn: () => audioSession.playTransientAsset(micOnSound).catch(() => false),
   micOnBeforeRecording: () =>
     audioSession.playRecordingStartCue(
       micStartSafeSound,
       900,
     ),
-  micOff: () => audioSession.playTransientAsset(micOffSound),
-  error: () => audioSession.playTransientAsset(errorSound),
-  success: () => audioSession.playTransientAsset(successSound),
+  micOff: () => audioSession.playTransientAsset(micOffSound).catch(() => false),
+  error: () => audioSession.playTransientAsset(errorSound).catch(() => false),
+  success: () => audioSession.playTransientAsset(successSound).catch(() => false),
 };
 
+let cancelCurrent: (() => void) | undefined;
+
 export async function stopRoleplayAudioPlayback() {
+  cancelCurrent?.();
   await audioSession.stopManagedPlayback();
 }
 
@@ -65,49 +69,78 @@ export async function primeRoleplayAudioPlayback() {
 export async function speakRoleplayText(args: {
   text: string;
   voiceProfile?: string;
+  selectedStyle?: string;
   speed?: number;
   onStart?: () => void;
   onFinish?: () => void;
   onUnavailable?: () => void;
 }) {
+  cancelCurrent?.();
+  let active = true;
+  let clip: string | undefined;
+  const controller = hostedVoiceEnabled() ? new AbortController() : null;
+  const release = () => {
+    if (!active) return;
+    active = false;
+    controller?.abort();
+    if (clip) URL.revokeObjectURL(clip);
+    cancelCurrent = undefined;
+  };
+  cancelCurrent = release;
+  const unavailable = () => {
+    if (!active) return;
+    release();
+    args.onUnavailable?.();
+  };
+
   try {
-    const audio = await requestVoiceTts({
-      text: args.text,
-      mode: 'roleplay',
-      voiceProfile: args.voiceProfile,
-      voicePreference: voicePreferenceForProfile(args.voiceProfile),
-      replayable: true,
-      speed: args.speed,
-    });
-
-    if (!audio?.url) {
-      args.onUnavailable?.();
-      return false;
-    }
-
-    const source = { uri: audio.url };
-
-    // Backend TTS exists here. If playback fails after this point, it is a
-    // browser playback/autoplay issue, not a missing TTS issue.
-    for (const delayMs of [0, 180, 420, 800]) {
-      if (delayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
+    await audioSession.stopManagedPlayback();
+    if (!active) return false;
+    const voicePreference = voicePreferenceForProfile(args.voiceProfile);
+    let uri: string | undefined;
+    if (controller) {
+      const timeout = setTimeout(() => controller.abort(), 45000);
+      try {
+        const style = args.selectedStyle ?? voicePreference ?? 'default';
+        clip = await requestObumClip(args.text, style, controller.signal, args.speed);
+        if (!active) {
+          URL.revokeObjectURL(clip);
+          return false;
+        }
+        uri = clip;
+      } finally {
+        clearTimeout(timeout);
       }
-
-      const played = await audioSession.playManaged(source, {
-        onStart: args.onStart,
-        onEnd: args.onFinish,
-        onFail: undefined,
+    } else {
+      const audio = await requestVoiceTts({
+        text: args.text, mode: 'roleplay', voiceProfile: args.voiceProfile,
+        voicePreference, replayable: true, speed: args.speed,
       });
+      uri = audio?.url;
+    }
+    if (!uri) throw new Error('Missing audio');
 
+    for (const delayMs of [0, 180, 420, 800]) {
+      if (delayMs) await new Promise(resolve => setTimeout(resolve, delayMs));
+      if (!active) return false;
+      let started = false;
+      const played = await audioSession.playManaged({ uri }, {
+        onStart: () => { if (active) args.onStart?.(); },
+        onEnd: () => {
+          if (!active) return;
+          release();
+          args.onFinish?.();
+        },
+        onFail: () => { if (started) unavailable(); },
+      });
       if (played) {
+        started = true;
         return true;
       }
     }
-
-    return false;
+    release();
   } catch {
-    args.onUnavailable?.();
-    return false;
+    unavailable();
   }
+  return false;
 }
